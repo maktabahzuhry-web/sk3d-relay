@@ -1,35 +1,39 @@
 /**
- * StudioKarya 3D — sk3d-relay-worker.js (v5 — 12 Pemain, Anti-Cheat, Validasi Kecepatan/Skor, Cloud Save Kreator)
+ * StudioKarya 3D — sk3d-relay-worker.js (v6 — 12 Pemain, Anti-Cheat, Match Ronde, Avatar Sync, Cloud Save & Thumbnail Katalog)
  * Cloudflare Worker + SQLite Durable Object (Free Plan compatible).
  *
  * Endpoints:
- *  - GET    /health                        -> Status server (version: 5, maxPlayers: 12)
- *  - WS     /ws?room=ABCD                  -> Relay mabar real-time maks. 12 pemain (anti-spoof, speed check, throttle)
+ *  - GET    /health                        -> Status server (version: 6, maxPlayers: 12)
+ *  - WS     /ws?room=ABCD                  -> Relay mabar real-time maks. 12 pemain (anti-spoof, speed check, match state, cosmetics)
  *  - GET    /leaderboard?room=ABCD         -> Ambil Top 10 skor room
- *  - POST   /leaderboard?room=ABCD         -> Kirim skor { name, score, sid } (tervalidasi & anti-spam)
+ *  - POST   /leaderboard?room=ABCD         -> Kirim skor { name, score, sid } (tervalidasi & anti-lonjakan)
  *  - GET    /room-state?room=ABCD          -> Ambil peta tersimpan room
  *  - POST   /room-state?room=ABCD          -> Simpan snapshot peta room (JSON valid, maks. 100 KB)
  *  - GET    /projects?user=HANDLE          -> Daftar proyek cloud milik kreator (metadata saja)
  *  - GET    /project?user=HANDLE&id=ID     -> Ambil JSON proyek cloud kreator
  *  - POST   /project?user=HANDLE           -> Simpan/update proyek cloud { id, title, pinHash, data } (maks. 100 KB)
  *  - GET    /catalog                       -> Ambil daftar game komunitas (maks. 50)
- *  - POST   /catalog                       -> Terbitkan/remix game komunitas ke katalog global
+ *  - POST   /catalog                       -> Terbitkan/remix game komunitas + thumbnail opsional ke katalog global
  */
 
 const MAX_PLAYERS = 12;
 const MAX_MSG_BYTES = 1024;
 const MAX_STATE_BYTES = 102400; // 100 KB
+const MAX_THUMB_LEN = 18000; // ~13 KB base64 image thumbnail
 const MAX_SCORE = 1000000;
 const MAX_SCORE_JUMP = 2500;
 const POS_BOUND = 500;
-const MAX_SPEED_MPS = 45; // batas wajar kecepatan per detik
-const TELEPORT_GRACE_DIST = 14; // toleransi untuk portal / checkpoint / respawn
+const MAX_SPEED_MPS = 45;
+const TELEPORT_GRACE_DIST = 14;
 const CHAT_GAP_MS = 750;
 const OTHER_GAP_MS = 180;
 const SCORE_COOLDOWN_MS = 2000;
 const MAX_PROJECTS_PER_USER = 15;
 const MAX_CATALOG_ITEMS = 50;
-const ALLOWED_TYPES = new Set(['pos', 'chat', 'obj', 'obj_add', 'obj_del', 'obj_upd', 'leave', 'ping', 'hello']);
+const ALLOWED_TYPES = new Set([
+  'pos', 'chat', 'obj', 'obj_add', 'obj_del', 'obj_upd',
+  'leave', 'ping', 'hello', 'match_cmd'
+]);
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -60,6 +64,13 @@ function cleanId(val, maxLen = 40) {
   return String(val || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, maxLen);
 }
 
+function cleanThumb(val) {
+  const s = String(val || '').trim();
+  if (!s || s.length > MAX_THUMB_LEN) return '';
+  if (/^data:image\/(webp|jpeg|png);base64,[a-zA-Z0-9+/=]+$/.test(s)) return s;
+  return '';
+}
+
 function isFiniteInBound(n, bound) {
   return typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= bound;
 }
@@ -70,18 +81,23 @@ export class GameRoom {
     this.env = env;
     this.roomCode = '';
     this.sockets = new Set();
-    // socket -> { id, sid, room, lastPos, lastPosAt, lastChatAt, lastOtherAt, warnings }
+    // socket -> { id, sid, room, lastPos, lastPosAt, lastChatAt, lastOtherAt, warnings, name }
     this.meta = new Map();
-    // playerKey -> { ts, score }
     this.lastScoreInfo = new Map();
-    // id -> socket (anti-spoof binding)
     this.idOwners = new Map();
+    // Authoritative match state for competitive rooms
+    this.match = {
+      status: 'idle', // idle | running | finished
+      mode: 'roleplay',
+      startedAt: 0,
+      durationSec: 60,
+      winner: '',
+      finishedAt: 0
+    };
   }
 
   getPosGapMs() {
-    const n = this.sockets.size;
-    if (n <= 6) return 75;
-    return 115;
+    return this.sockets.size <= 6 ? 75 : 115;
   }
 
   broadcast(data, excludeSocket = null) {
@@ -108,14 +124,49 @@ export class GameRoom {
     }
   }
 
+  handleMatchCmd(msg, info) {
+    const cmd = String(msg.cmd || '');
+    const now = Date.now();
+    if (cmd === 'start') {
+      const dur = Math.max(15, Math.min(300, Math.floor(Number(msg.durationSec) || 60)));
+      const mode = cleanText(msg.mode, 20, 'roleplay').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'roleplay';
+      this.match = {
+        status: 'running',
+        mode,
+        startedAt: now,
+        durationSec: dur,
+        winner: '',
+        finishedAt: 0
+      };
+    } else if (cmd === 'finish') {
+      if (this.match.status !== 'running') return;
+      const elapsed = (now - this.match.startedAt) / 1000;
+      // Guard instant finish spoofing (< 1s)
+      if (elapsed < 1.0) return;
+      this.match.status = 'finished';
+      this.match.winner = cleanText(msg.n || info.name || 'Pemain', 14, 'Pemain');
+      this.match.finishedAt = now;
+    } else if (cmd === 'reset') {
+      this.match = {
+        status: 'idle',
+        mode: this.match.mode || 'roleplay',
+        startedAt: 0,
+        durationSec: 60,
+        winner: '',
+        finishedAt: 0
+      };
+    } else {
+      return;
+    }
+    this.broadcast(JSON.stringify({ t: 'match', room: info.room, match: this.match, serverNow: now }));
+  }
+
   async handleCreatorProjects(url, request) {
-    // 1. List creator projects (metadata only)
     if (url.pathname === '/projects') {
       const list = (await this.state.storage.get('projects_meta')) || [];
       return jsonResponse({ ok: true, projects: list });
     }
 
-    // 2. Get single project
     if (url.pathname === '/project' && request.method === 'GET') {
       const projId = cleanId(url.searchParams.get('id'));
       if (!projId) return jsonResponse({ ok: false, error: 'Parameter id wajib diisi' }, 400);
@@ -125,7 +176,6 @@ export class GameRoom {
       return jsonResponse({ ok: true, project: publicProj, locked: Boolean(pinHash) });
     }
 
-    // 3. Save / update single project
     if (url.pathname === '/project' && request.method === 'POST') {
       const raw = await request.text();
       if (!raw || raw.length > MAX_STATE_BYTES) {
@@ -196,12 +246,10 @@ export class GameRoom {
     const sanitizedRoom = rawRoom.replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (sanitizedRoom) this.roomCode = sanitizedRoom;
 
-    // 0. Creator Cloud Projects (scoped per handle Durable Object)
     if (url.pathname === '/projects' || url.pathname === '/project') {
       return this.handleCreatorProjects(url, request);
     }
 
-    // 1. Cloud Leaderboard (anti-spam + sanity check + monotonic guard)
     if (url.pathname === '/leaderboard') {
       if (request.method === 'POST') {
         const body = await request.json().catch(() => null);
@@ -222,7 +270,6 @@ export class GameRoom {
         if (now - prev.ts < SCORE_COOLDOWN_MS) {
           return jsonResponse({ ok: false, error: 'Terlalu cepat, tunggu sebentar sebelum kirim skor lagi' }, 429);
         }
-        // Anti-spike guard if player already submitted recently within 30s
         if (prev.ts > 0 && (now - prev.ts) < 30000 && score - prev.score > MAX_SCORE_JUMP) {
           return jsonResponse({ ok: false, error: 'Lonjakan skor tidak wajar terdeteksi' }, 400);
         }
@@ -248,7 +295,6 @@ export class GameRoom {
       return jsonResponse({ ok: true, leaderboard: board });
     }
 
-    // 2. Shared Room Map Save (validated JSON, up to 100 KB)
     if (url.pathname === '/room-state') {
       if (request.method === 'POST') {
         const raw = await request.text();
@@ -271,7 +317,6 @@ export class GameRoom {
       return new Response(saved, { headers: { 'Content-Type': 'application/json', ...CORS } });
     }
 
-    // 3. Community Catalog Metadata (stored in GLOBAL Durable Object, supports cloud/remix link)
     if (url.pathname === '/catalog') {
       if (request.method === 'POST') {
         const body = await request.json().catch(() => null);
@@ -291,6 +336,7 @@ export class GameRoom {
         const desc = cleanText(body.desc, 160, '');
         const cloudProjectId = cleanId(body.cloudProjectId, 40);
         const remixFrom = cleanId(body.remixFrom, 40);
+        const thumb = cleanThumb(body.thumb);
 
         const entry = {
           id: 'cat_' + Date.now().toString(36),
@@ -302,6 +348,7 @@ export class GameRoom {
           desc,
           cloudProjectId,
           remixFrom,
+          thumb,
           publishedAt: new Date().toISOString().slice(0, 10)
         };
 
@@ -319,9 +366,8 @@ export class GameRoom {
       return jsonResponse({ ok: true, catalog: list });
     }
 
-    // 4. WebSocket Relay (12-player cap + anti-spoof + speed validation + throttle)
     if (upgradeHeader.toLowerCase() !== 'websocket') {
-      return jsonResponse({ ok: true, players: this.sockets.size, max: MAX_PLAYERS });
+      return jsonResponse({ ok: true, players: this.sockets.size, max: MAX_PLAYERS, match: this.match });
     }
 
     if (this.sockets.size >= MAX_PLAYERS) {
@@ -340,6 +386,7 @@ export class GameRoom {
     this.meta.set(server, {
       id: null,
       sid: null,
+      name: 'Pemain',
       room: sanitizedRoom || this.roomCode || 'LOBBY',
       lastPos: null,
       lastPosAt: 0,
@@ -349,7 +396,14 @@ export class GameRoom {
     });
 
     try {
-      server.send(JSON.stringify({ t: 'welcome', room: sanitizedRoom || this.roomCode || 'LOBBY', players: this.sockets.size, max: MAX_PLAYERS }));
+      server.send(JSON.stringify({
+        t: 'welcome',
+        room: sanitizedRoom || this.roomCode || 'LOBBY',
+        players: this.sockets.size,
+        max: MAX_PLAYERS,
+        match: this.match,
+        serverNow: Date.now()
+      }));
     } catch (_) {
       this.removeSocket(server, false);
       return new Response(null, { status: 101, webSocket: client });
@@ -384,12 +438,10 @@ export class GameRoom {
         return;
       }
 
-      // Bind player id & anti-spoof session token
       const pktId = msg.id && typeof msg.id === 'string' ? cleanId(msg.id, 32) : '';
       if (pktId) {
         const owner = this.idOwners.get(pktId);
         if (owner && owner !== server) {
-          // Reject spoofed packet claiming another connected socket's ID
           info.warnings += 1;
           return;
         }
@@ -407,9 +459,21 @@ export class GameRoom {
         else if (info.sid !== cleanSid) return;
       }
 
+      if (msg.n && typeof msg.n === 'string') {
+        info.name = cleanText(msg.n, 14, info.name);
+      }
+
       if (msg.room && typeof msg.room === 'string') {
         const cleanRoom = msg.room.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
         if (cleanRoom) info.room = cleanRoom;
+      }
+
+      if (type === 'match_cmd') {
+        const now = Date.now();
+        if (now - info.lastOtherAt < OTHER_GAP_MS) return;
+        info.lastOtherAt = now;
+        this.handleMatchCmd(msg, info);
+        return;
       }
 
       const now = Date.now();
@@ -423,8 +487,6 @@ export class GameRoom {
         if (!isFiniteInBound(x, POS_BOUND) || !isFiniteInBound(y, POS_BOUND) || !isFiniteInBound(z, POS_BOUND)) {
           return;
         }
-
-        // Anti-cheat: speed/delta validation with grace for legitimate portal/checkpoint teleports
         if (info.lastPos) {
           const dtSec = Math.max(0.05, (now - info.lastPos.ts) / 1000);
           const dist = Math.hypot(x - info.lastPos.x, z - info.lastPos.z);
@@ -442,6 +504,9 @@ export class GameRoom {
         }
         info.lastPos = { x, y, z, ts: now };
         info.lastPosAt = now;
+        if (msg.acc !== undefined) msg.acc = cleanId(msg.acc, 16);
+        if (msg.trail !== undefined) msg.trail = cleanId(msg.trail, 16);
+        outbound = JSON.stringify(msg);
       } else if (type === 'chat') {
         if (now - info.lastChatAt < CHAT_GAP_MS) return;
         const rawChat = msg.m !== undefined ? msg.m : msg.text;
@@ -475,7 +540,7 @@ export default {
       return jsonResponse({
         status: 'ok',
         service: 'StudioKarya 3D Relay',
-        version: 5,
+        version: 6,
         maxPlayers: MAX_PLAYERS
       });
     }
