@@ -1,16 +1,19 @@
 /**
- * StudioKarya 3D — sk3d-relay-worker.js (v2 — WebSocket 5 Pemain + Cloud Leaderboard + Room Save)
+ * StudioKarya 3D — sk3d-relay-worker.js (v3 — WebSocket 25 Pemain Hemat Kuota + Cloud Leaderboard + Room Save + Katalog)
  * Cloudflare Worker + SQLite Durable Object (Free Plan compatible).
  * Endpoints:
  *  - GET  /health                    -> Status server
- *  - WS   /ws?room=ABCD              -> Relay mabar real-time maks. 5 pemain
+ *  - WS   /ws?room=ABCD              -> Relay mabar real-time maks. 25 pemain (adaptive throttle)
  *  - GET  /leaderboard?room=ABCD     -> Ambil Top 10 skor room
  *  - POST /leaderboard?room=ABCD     -> Kirim skor { name, score }
  *  - GET  /room-state?room=ABCD      -> Ambil peta tersimpan room
  *  - POST /room-state?room=ABCD      -> Simpan snapshot peta room (maks 100 KB)
+ *  - GET  /catalog                   -> Ambil daftar game komunitas (maks 30)
+ *  - POST /catalog                   -> Terbitkan info game komunitas { title, author, genre, mode, desc }
  */
 
-const MAX_PLAYERS = 5;
+const MAX_PLAYERS = 25;
+const MAX_MSG_BYTES = 1024;
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -22,6 +25,15 @@ export class GameRoom {
     this.state = state;
     this.env = env;
     this.sockets = new Set();
+    this.lastMsgAt = new Map(); // per-socket throttle timestamp
+  }
+
+  // Adaptive per-player send gap keeps Free-Plan DO fan-out smooth up to 25 players
+  getMinGapMs() {
+    const n = this.sockets.size;
+    if (n <= 8) return 80;
+    if (n <= 16) return 145;
+    return 195;
   }
 
   async fetch(request) {
@@ -69,7 +81,40 @@ export class GameRoom {
       return new Response(saved, { headers: { 'Content-Type': 'application/json', ...CORS } });
     }
 
-    // 3. WebSocket Relay (strict 5-player cap)
+    // 3. Community Catalog Metadata (stored in GLOBAL Durable Object)
+    if (url.pathname === '/catalog') {
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const title = String(body.title || '').trim().slice(0, 40);
+        if (!title) {
+          return new Response(JSON.stringify({ ok: false, error: 'Judul wajib diisi' }), {
+            status: 400, headers: { 'Content-Type': 'application/json', ...CORS }
+          });
+        }
+        const entry = {
+          id: 'cat_' + Date.now(),
+          title,
+          author: String(body.author || 'Kreator').trim().slice(0, 24),
+          genre: String(body.genre || 'lainnya').slice(0, 16),
+          mode: String(body.mode || 'roleplay').slice(0, 20),
+          desc: String(body.desc || '').trim().slice(0, 160),
+          publishedAt: new Date().toISOString().slice(0, 10)
+        };
+        const list = (await this.state.storage.get('catalog')) || [];
+        list.unshift(entry);
+        const capped = list.slice(0, 30);
+        await this.state.storage.put('catalog', capped);
+        return new Response(JSON.stringify({ ok: true, entry, catalog: capped }), {
+          headers: { 'Content-Type': 'application/json', ...CORS }
+        });
+      }
+      const list = (await this.state.storage.get('catalog')) || [];
+      return new Response(JSON.stringify({ ok: true, catalog: list }), {
+        headers: { 'Content-Type': 'application/json', ...CORS }
+      });
+    }
+
+    // 4. WebSocket Relay (25-player cap + adaptive throttle)
     if (upgradeHeader.toLowerCase() !== 'websocket') {
       return new Response(
         JSON.stringify({ ok: true, players: this.sockets.size, max: MAX_PLAYERS }),
@@ -78,7 +123,7 @@ export class GameRoom {
     }
 
     if (this.sockets.size >= MAX_PLAYERS) {
-      return new Response('Room penuh (maksimal 5 pemain).', { status: 403 });
+      return new Response(`Room penuh (maksimal ${MAX_PLAYERS} pemain).`, { status: 403, headers: CORS });
     }
 
     const pair = new WebSocketPair();
@@ -87,14 +132,30 @@ export class GameRoom {
     server.accept();
     this.sockets.add(server);
 
-    const cleanup = () => this.sockets.delete(server);
+    const cleanup = () => {
+      this.sockets.delete(server);
+      this.lastMsgAt.delete(server);
+    };
 
     server.addEventListener('message', (event) => {
       const data = typeof event.data === 'string' ? event.data : '';
-      if (!data || data.length > 1024) return;
+      if (!data || data.length > MAX_MSG_BYTES) return;
+
+      // Never throttle chat, leave, or object sync packets — only high-frequency pos updates
+      const isPos = data.includes('"t":"pos"');
+      if (isPos) {
+        const now = Date.now();
+        const prev = this.lastMsgAt.get(server) || 0;
+        if (now - prev < this.getMinGapMs()) return;
+        this.lastMsgAt.set(server, now);
+      }
+
       for (const peer of this.sockets) {
         if (peer !== server) {
-          try { peer.send(data); } catch (_) { this.sockets.delete(peer); }
+          try { peer.send(data); } catch (_) {
+            this.sockets.delete(peer);
+            this.lastMsgAt.delete(peer);
+          }
         }
       }
     });
@@ -112,9 +173,14 @@ export default {
 
     if (url.pathname === '/' || url.pathname === '/health') {
       return new Response(
-        JSON.stringify({ status: 'ok', service: 'StudioKarya 3D Relay', version: 2, maxPlayers: MAX_PLAYERS }),
+        JSON.stringify({ status: 'ok', service: 'StudioKarya 3D Relay', version: 3, maxPlayers: MAX_PLAYERS }),
         { headers: { 'Content-Type': 'application/json', ...CORS } }
       );
+    }
+
+    if (url.pathname === '/catalog') {
+      const id = env.GAME_ROOM.idFromName('GLOBAL');
+      return env.GAME_ROOM.get(id).fetch(request);
     }
 
     if (url.pathname === '/ws' || url.pathname === '/leaderboard' || url.pathname === '/room-state') {
@@ -125,6 +191,6 @@ export default {
       return stub.fetch(request);
     }
 
-    return new Response('Gunakan /health, /ws, /leaderboard, atau /room-state', { status: 404, headers: CORS });
+    return new Response('Gunakan /health, /ws, /leaderboard, /room-state, atau /catalog', { status: 404, headers: CORS });
   }
 };
