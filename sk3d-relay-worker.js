@@ -1,26 +1,34 @@
 /**
- * StudioKarya 3D — sk3d-relay-worker.js (v4 — 12 Pemain, Anti-Spam, Validasi JSON, Ghost-Cleanup)
+ * StudioKarya 3D — sk3d-relay-worker.js (v5 — 12 Pemain, Anti-Cheat, Validasi Kecepatan/Skor, Cloud Save Kreator)
  * Cloudflare Worker + SQLite Durable Object (Free Plan compatible).
  *
  * Endpoints:
- *  - GET  /health                    -> Status server (version: 4, maxPlayers: 12)
- *  - WS   /ws?room=ABCD              -> Relay mabar real-time maks. 12 pemain (adaptive throttle + sanitasi)
- *  - GET  /leaderboard?room=ABCD     -> Ambil Top 10 skor room
- *  - POST /leaderboard?room=ABCD     -> Kirim skor { name, score } (tervalidasi & anti-spam)
- *  - GET  /room-state?room=ABCD      -> Ambil peta tersimpan room
- *  - POST /room-state?room=ABCD      -> Simpan snapshot peta room (JSON valid, maks. 100 KB)
- *  - GET  /catalog                   -> Ambil daftar game komunitas (maks. 30)
- *  - POST /catalog                   -> Terbitkan/perbarui game komunitas { title, author, genre, mode, desc }
+ *  - GET    /health                        -> Status server (version: 5, maxPlayers: 12)
+ *  - WS     /ws?room=ABCD                  -> Relay mabar real-time maks. 12 pemain (anti-spoof, speed check, throttle)
+ *  - GET    /leaderboard?room=ABCD         -> Ambil Top 10 skor room
+ *  - POST   /leaderboard?room=ABCD         -> Kirim skor { name, score, sid } (tervalidasi & anti-spam)
+ *  - GET    /room-state?room=ABCD          -> Ambil peta tersimpan room
+ *  - POST   /room-state?room=ABCD          -> Simpan snapshot peta room (JSON valid, maks. 100 KB)
+ *  - GET    /projects?user=HANDLE          -> Daftar proyek cloud milik kreator (metadata saja)
+ *  - GET    /project?user=HANDLE&id=ID     -> Ambil JSON proyek cloud kreator
+ *  - POST   /project?user=HANDLE           -> Simpan/update proyek cloud { id, title, pinHash, data } (maks. 100 KB)
+ *  - GET    /catalog                       -> Ambil daftar game komunitas (maks. 50)
+ *  - POST   /catalog                       -> Terbitkan/remix game komunitas ke katalog global
  */
 
 const MAX_PLAYERS = 12;
 const MAX_MSG_BYTES = 1024;
-const MAX_ROOM_STATE_BYTES = 102400; // 100 KB
+const MAX_STATE_BYTES = 102400; // 100 KB
 const MAX_SCORE = 1000000;
+const MAX_SCORE_JUMP = 2500;
 const POS_BOUND = 500;
+const MAX_SPEED_MPS = 45; // batas wajar kecepatan per detik
+const TELEPORT_GRACE_DIST = 14; // toleransi untuk portal / checkpoint / respawn
 const CHAT_GAP_MS = 750;
 const OTHER_GAP_MS = 180;
 const SCORE_COOLDOWN_MS = 2000;
+const MAX_PROJECTS_PER_USER = 15;
+const MAX_CATALOG_ITEMS = 50;
 const ALLOWED_TYPES = new Set(['pos', 'chat', 'obj', 'obj_add', 'obj_del', 'obj_upd', 'leave', 'ping', 'hello']);
 
 const CORS = {
@@ -41,6 +49,17 @@ function cleanText(val, maxLen, fallback = '') {
   return (s || fallback).slice(0, maxLen);
 }
 
+function cleanHandle(val) {
+  return String(val || 'kreator')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 24) || 'kreator';
+}
+
+function cleanId(val, maxLen = 40) {
+  return String(val || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, maxLen);
+}
+
 function isFiniteInBound(n, bound) {
   return typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= bound;
 }
@@ -51,11 +70,14 @@ export class GameRoom {
     this.env = env;
     this.roomCode = '';
     this.sockets = new Set();
-    this.meta = new Map(); // socket -> { id, room, lastPosAt, lastChatAt, lastOtherAt }
-    this.lastScoreAt = new Map(); // playerKey -> timestamp
+    // socket -> { id, sid, room, lastPos, lastPosAt, lastChatAt, lastOtherAt, warnings }
+    this.meta = new Map();
+    // playerKey -> { ts, score }
+    this.lastScoreInfo = new Map();
+    // id -> socket (anti-spoof binding)
+    this.idOwners = new Map();
   }
 
-  // Adaptive send gap tailored for up to 12 players on Free-Plan Durable Object
   getPosGapMs() {
     const n = this.sockets.size;
     if (n <= 6) return 75;
@@ -77,10 +99,94 @@ export class GameRoom {
     const info = this.meta.get(ws);
     this.sockets.delete(ws);
     this.meta.delete(ws);
+    if (info && info.id && this.idOwners.get(info.id) === ws) {
+      this.idOwners.delete(info.id);
+    }
     if (notifyLeave && info && info.id) {
       const room = info.room || this.roomCode || '';
       this.broadcast(JSON.stringify({ t: 'leave', id: info.id, room }));
     }
+  }
+
+  async handleCreatorProjects(url, request) {
+    // 1. List creator projects (metadata only)
+    if (url.pathname === '/projects') {
+      const list = (await this.state.storage.get('projects_meta')) || [];
+      return jsonResponse({ ok: true, projects: list });
+    }
+
+    // 2. Get single project
+    if (url.pathname === '/project' && request.method === 'GET') {
+      const projId = cleanId(url.searchParams.get('id'));
+      if (!projId) return jsonResponse({ ok: false, error: 'Parameter id wajib diisi' }, 400);
+      const saved = await this.state.storage.get('proj:' + projId);
+      if (!saved) return jsonResponse({ ok: false, error: 'Proyek tidak ditemukan' }, 404);
+      const { pinHash, ...publicProj } = saved;
+      return jsonResponse({ ok: true, project: publicProj, locked: Boolean(pinHash) });
+    }
+
+    // 3. Save / update single project
+    if (url.pathname === '/project' && request.method === 'POST') {
+      const raw = await request.text();
+      if (!raw || raw.length > MAX_STATE_BYTES) {
+        return jsonResponse(
+          { ok: false, error: 'Ukuran proyek kosong atau melebihi 100 KB' },
+          raw.length > MAX_STATE_BYTES ? 413 : 400
+        );
+      }
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch (_) {
+        return jsonResponse({ ok: false, error: 'Payload harus JSON valid' }, 400);
+      }
+      if (!body || typeof body !== 'object' || !body.data || typeof body.data !== 'object') {
+        return jsonResponse({ ok: false, error: 'Field data proyek wajib berupa objek JSON' }, 400);
+      }
+
+      const title = cleanText(body.title || body.data.name, 40, 'Game 3D');
+      const projId = cleanId(body.id) || ('prj_' + Date.now().toString(36));
+      const pinHash = cleanId(body.pinHash, 64);
+      const genre = cleanText(body.genre, 16, 'lainnya').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'lainnya';
+      const mode = cleanText(body.mode || body.data.gameMode, 20, 'roleplay').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'roleplay';
+      const desc = cleanText(body.desc, 160, '');
+
+      const existing = await this.state.storage.get('proj:' + projId);
+      if (existing && existing.pinHash && existing.pinHash !== pinHash) {
+        return jsonResponse({ ok: false, error: 'PIN Kreator salah untuk memperbarui proyek ini' }, 403);
+      }
+
+      const updatedAt = new Date().toISOString();
+      const record = {
+        id: projId,
+        title,
+        genre,
+        mode,
+        desc,
+        updatedAt,
+        pinHash: pinHash || (existing ? existing.pinHash : ''),
+        data: body.data
+      };
+      await this.state.storage.put('proj:' + projId, record);
+
+      const metaList = (await this.state.storage.get('projects_meta')) || [];
+      const filtered = metaList.filter((m) => m.id !== projId);
+      filtered.unshift({
+        id: projId,
+        title,
+        genre,
+        mode,
+        desc,
+        updatedAt,
+        locked: Boolean(record.pinHash),
+        bytes: raw.length
+      });
+      await this.state.storage.put('projects_meta', filtered.slice(0, MAX_PROJECTS_PER_USER));
+
+      return jsonResponse({ ok: true, id: projId, title, updatedAt, bytes: raw.length });
+    }
+
+    return jsonResponse({ ok: false, error: 'Endpoint proyek tidak dikenal' }, 404);
   }
 
   async fetch(request) {
@@ -90,7 +196,12 @@ export class GameRoom {
     const sanitizedRoom = rawRoom.replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (sanitizedRoom) this.roomCode = sanitizedRoom;
 
-    // 1. Cloud Leaderboard (stored in Durable Object SQLite storage)
+    // 0. Creator Cloud Projects (scoped per handle Durable Object)
+    if (url.pathname === '/projects' || url.pathname === '/project') {
+      return this.handleCreatorProjects(url, request);
+    }
+
+    // 1. Cloud Leaderboard (anti-spam + sanity check + monotonic guard)
     if (url.pathname === '/leaderboard') {
       if (request.method === 'POST') {
         const body = await request.json().catch(() => null);
@@ -107,11 +218,15 @@ export class GameRoom {
 
         const now = Date.now();
         const key = name.toLowerCase();
-        const prevSubmit = this.lastScoreAt.get(key) || 0;
-        if (now - prevSubmit < SCORE_COOLDOWN_MS) {
+        const prev = this.lastScoreInfo.get(key) || { ts: 0, score: 0 };
+        if (now - prev.ts < SCORE_COOLDOWN_MS) {
           return jsonResponse({ ok: false, error: 'Terlalu cepat, tunggu sebentar sebelum kirim skor lagi' }, 429);
         }
-        this.lastScoreAt.set(key, now);
+        // Anti-spike guard if player already submitted recently within 30s
+        if (prev.ts > 0 && (now - prev.ts) < 30000 && score - prev.score > MAX_SCORE_JUMP) {
+          return jsonResponse({ ok: false, error: 'Lonjakan skor tidak wajar terdeteksi' }, 400);
+        }
+        this.lastScoreInfo.set(key, { ts: now, score: Math.max(prev.score, score) });
 
         const board = (await this.state.storage.get('leaderboard')) || [];
         const existing = board.find((r) => r.name === name);
@@ -137,10 +252,10 @@ export class GameRoom {
     if (url.pathname === '/room-state') {
       if (request.method === 'POST') {
         const raw = await request.text();
-        if (!raw || raw.length > MAX_ROOM_STATE_BYTES) {
+        if (!raw || raw.length > MAX_STATE_BYTES) {
           return jsonResponse(
             { ok: false, error: 'Ukuran peta kosong atau melebihi 100 KB' },
-            raw.length > MAX_ROOM_STATE_BYTES ? 413 : 400
+            raw.length > MAX_STATE_BYTES ? 413 : 400
           );
         }
         try {
@@ -156,7 +271,7 @@ export class GameRoom {
       return new Response(saved, { headers: { 'Content-Type': 'application/json', ...CORS } });
     }
 
-    // 3. Community Catalog Metadata (stored in GLOBAL Durable Object)
+    // 3. Community Catalog Metadata (stored in GLOBAL Durable Object, supports cloud/remix link)
     if (url.pathname === '/catalog') {
       if (request.method === 'POST') {
         const body = await request.json().catch(() => null);
@@ -170,16 +285,23 @@ export class GameRoom {
         }
 
         const author = cleanText(body.author, 24, 'Kreator');
+        const userHandle = cleanHandle(body.userHandle || author);
         const genre = cleanText(body.genre, 16, 'lainnya').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'lainnya';
         const mode = cleanText(body.mode, 20, 'roleplay').toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'roleplay';
         const desc = cleanText(body.desc, 160, '');
+        const cloudProjectId = cleanId(body.cloudProjectId, 40);
+        const remixFrom = cleanId(body.remixFrom, 40);
+
         const entry = {
-          id: 'cat_' + Date.now(),
+          id: 'cat_' + Date.now().toString(36),
           title,
           author,
+          userHandle,
           genre,
           mode,
           desc,
+          cloudProjectId,
+          remixFrom,
           publishedAt: new Date().toISOString().slice(0, 10)
         };
 
@@ -188,7 +310,7 @@ export class GameRoom {
           (item) => !(item.title.toLowerCase() === title.toLowerCase() && item.author.toLowerCase() === author.toLowerCase())
         );
         filtered.unshift(entry);
-        const capped = filtered.slice(0, 30);
+        const capped = filtered.slice(0, MAX_CATALOG_ITEMS);
         await this.state.storage.put('catalog', capped);
         return jsonResponse({ ok: true, entry, catalog: capped });
       }
@@ -197,7 +319,7 @@ export class GameRoom {
       return jsonResponse({ ok: true, catalog: list });
     }
 
-    // 4. WebSocket Relay (12-player cap + adaptive throttle + JSON validation)
+    // 4. WebSocket Relay (12-player cap + anti-spoof + speed validation + throttle)
     if (upgradeHeader.toLowerCase() !== 'websocket') {
       return jsonResponse({ ok: true, players: this.sockets.size, max: MAX_PLAYERS });
     }
@@ -217,10 +339,13 @@ export class GameRoom {
     this.sockets.add(server);
     this.meta.set(server, {
       id: null,
+      sid: null,
       room: sanitizedRoom || this.roomCode || 'LOBBY',
+      lastPos: null,
       lastPosAt: 0,
       lastChatAt: 0,
-      lastOtherAt: 0
+      lastOtherAt: 0,
+      warnings: 0
     });
 
     try {
@@ -259,9 +384,29 @@ export class GameRoom {
         return;
       }
 
-      if (msg.id && typeof msg.id === 'string') {
-        info.id = cleanText(msg.id, 32, '');
+      // Bind player id & anti-spoof session token
+      const pktId = msg.id && typeof msg.id === 'string' ? cleanId(msg.id, 32) : '';
+      if (pktId) {
+        const owner = this.idOwners.get(pktId);
+        if (owner && owner !== server) {
+          // Reject spoofed packet claiming another connected socket's ID
+          info.warnings += 1;
+          return;
+        }
+        if (!info.id) {
+          info.id = pktId;
+          this.idOwners.set(pktId, server);
+        } else if (info.id !== pktId) {
+          return;
+        }
       }
+
+      if (msg.sid && typeof msg.sid === 'string') {
+        const cleanSid = cleanId(msg.sid, 32);
+        if (!info.sid) info.sid = cleanSid;
+        else if (info.sid !== cleanSid) return;
+      }
+
       if (msg.room && typeof msg.room === 'string') {
         const cleanRoom = msg.room.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
         if (cleanRoom) info.room = cleanRoom;
@@ -272,17 +417,33 @@ export class GameRoom {
 
       if (type === 'pos') {
         if (now - info.lastPosAt < this.getPosGapMs()) return;
-        if (
-          ('x' in msg && !isFiniteInBound(Number(msg.x), POS_BOUND)) ||
-          ('y' in msg && !isFiniteInBound(Number(msg.y), POS_BOUND)) ||
-          ('z' in msg && !isFiniteInBound(Number(msg.z), POS_BOUND))
-        ) {
+        const x = Number(msg.x);
+        const y = Number(msg.y);
+        const z = Number(msg.z);
+        if (!isFiniteInBound(x, POS_BOUND) || !isFiniteInBound(y, POS_BOUND) || !isFiniteInBound(z, POS_BOUND)) {
           return;
         }
+
+        // Anti-cheat: speed/delta validation with grace for legitimate portal/checkpoint teleports
+        if (info.lastPos) {
+          const dtSec = Math.max(0.05, (now - info.lastPos.ts) / 1000);
+          const dist = Math.hypot(x - info.lastPos.x, z - info.lastPos.z);
+          if (dist > TELEPORT_GRACE_DIST && dist / dtSec > MAX_SPEED_MPS) {
+            info.warnings += 1;
+            if (info.warnings > 8) {
+              try {
+                server.send(JSON.stringify({ t: 'warn', code: 'SPEED_LIMIT' }));
+              } catch (_) {}
+              info.warnings = 0;
+            }
+            return;
+          }
+          info.warnings = Math.max(0, info.warnings - 1);
+        }
+        info.lastPos = { x, y, z, ts: now };
         info.lastPosAt = now;
       } else if (type === 'chat') {
         if (now - info.lastChatAt < CHAT_GAP_MS) return;
-        // Compatible with engine-multiplayer.js (`m`) and optional `text` field
         const rawChat = msg.m !== undefined ? msg.m : msg.text;
         const sanitized = cleanText(rawChat, 120, '');
         if (!sanitized) return;
@@ -314,13 +475,19 @@ export default {
       return jsonResponse({
         status: 'ok',
         service: 'StudioKarya 3D Relay',
-        version: 4,
+        version: 5,
         maxPlayers: MAX_PLAYERS
       });
     }
 
     if (url.pathname === '/catalog') {
       const id = env.GAME_ROOM.idFromName('GLOBAL');
+      return env.GAME_ROOM.get(id).fetch(request);
+    }
+
+    if (url.pathname === '/projects' || url.pathname === '/project') {
+      const userHandle = cleanHandle(url.searchParams.get('user'));
+      const id = env.GAME_ROOM.idFromName('USER_' + userHandle);
       return env.GAME_ROOM.get(id).fetch(request);
     }
 
@@ -332,7 +499,7 @@ export default {
       return stub.fetch(request);
     }
 
-    return new Response('Gunakan /health, /ws, /leaderboard, /room-state, atau /catalog', {
+    return new Response('Gunakan /health, /ws, /leaderboard, /room-state, /projects, /project, atau /catalog', {
       status: 404,
       headers: CORS
     });
